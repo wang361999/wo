@@ -10,6 +10,13 @@
  * 只抓首页（忽略提交里的路径），避免用专门做好的内页冒充；不查 JS 渲染后的 DOM，
  * 也不接受注释 / script / 隐藏元素里的链接。
  *
+ * 收录门槛：只收百度能正常收录的正常站点。
+ *   - 临时 / 粘贴 / 隧道类托管（srv.us、pastehtml.dev、ngrok、trycloudflare…）直接拒收；
+ *   - 主域名前的子域标签是随机长前缀（长、无连字符、数字多或几乎无元音）直接拒收；
+ *   - 首页 meta robots 标 noindex、响应头带 X-Robots-Tag: noindex、robots.txt 禁止
+ *     Baiduspider 抓取的，均判定为不可收录；
+ *   - 规则收紧前已上线的历史记录，下次复核时按同一规则自动移除。
+ *
  * 安全：SSRF 防护（域名白名单校验 + 逐步跟随重定向再校验）、同源写校验、
  * 双限流、单域名幂等、临时故障不计数、审核日志、可选的 CRON_SECRET。
  */
@@ -28,6 +35,17 @@ const LOCK = P + 'links:lock';        // 复核互斥锁，防并发重复跑
 const HOST_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const BAD_WORDS = /(博彩|赌博|色情|成人影片|办证|代开发票|代孕|枪支|毒品|私服|刷单|诈骗|套现|洗钱|盗版|外挂)/i;
 const HIDDEN_RE = /\bhidden\b|aria-hidden\s*=\s*["']?true|display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?![.\d])|font-size\s*:\s*0(?:px|em|rem)?\b|width\s*:\s*0(?:px)?\b|height\s*:\s*0(?:px)?\b/i;
+/* 临时 / 粘贴 / 隧道类托管：地址是随机长前缀，站点随时失效，百度不会收录。
+   这类地址即使放上回链，也只会给本站制造垃圾友链，提交阶段就直接拒掉。 */
+const EPHEMERAL_HOSTS = [
+  'srv.us', 'pastehtml.dev', 'pastehtml.com', 'htmlpasta.com', 'pastes.io',
+  'ngrok.io', 'ngrok.app', 'ngrok-free.app', 'ngrok-free.dev',
+  'trycloudflare.com', 'localtunnel.me', 'loca.lt', 'serveo.net', 'localhost.run',
+  'pagekite.me', 'telebit.io', 'bore.pub', 'tunnelto.dev', 'tunnelmole.dev',
+  'pinggy.io', 'pinggy.link', 'devtunnels.ms', 'gitpod.io',
+  'replit.dev', 'replit.app', 'repl.co', 'glitch.me',
+];
+const RANDOM_LABEL_MIN = 16;
 const MAX_LINKS = 60;                 // 友链位上限，防止无限灌水
 const FAIL_LIMIT = 3;                 // 连续 3 次查不到回链才下架（避免对方临时改版误删）
 const COOLDOWN = 20 * 3600 * 1000;    // 每条记录 20 小时内不重复检测
@@ -48,6 +66,29 @@ function cleanText(s, max) {
   return String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
 }
 
+/* 随机长前缀的特征：长、无连字符、数字多或几乎没有元音。
+   只检查主域名之前的子域标签，避免误伤 myawesomewebsite2024.com 这种正常品牌名。 */
+function looksRandomLabel(label) {
+  const s = String(label || '').toLowerCase();
+  if (s.length < RANDOM_LABEL_MIN || !/^[a-z0-9]+$/.test(s)) return false;
+  const digits = (s.match(/\d/g) || []).length;
+  const vowels = (s.match(/[aeiou]/g) || []).length;
+  return digits >= 2 || vowels <= Math.floor(s.length * 0.15);
+}
+
+function hostPolicyProblem(host) {
+  for (const s of EPHEMERAL_HOSTS) {
+    if (host === s || host.endsWith('.' + s)) {
+      return '这个地址属于临时/粘贴类托管，百度不会收录；请用你自己的独立域名';
+    }
+  }
+  const labels = host.split('.');
+  for (const label of labels.slice(0, Math.max(0, labels.length - 2))) {
+    if (looksRandomLabel(label)) return '域名前缀像是随机生成的临时地址，百度不会收录；请用正常域名';
+  }
+  return '';
+}
+
 function hostProblem(host) {
   const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!HOST_RE.test(h)) return '域名格式不对，请填公开网站的域名';
@@ -61,7 +102,7 @@ function hostProblem(host) {
   if (h === SELF_HOST || h === 'www.' + SELF_HOST || h.endsWith('.' + SELF_HOST)) {
     return '本站不能和自己结为友链';
   }
-  return '';
+  return hostPolicyProblem(h);
 }
 
 function portProblem(u) {
@@ -160,7 +201,7 @@ async function fetchHome(entryUrl, submitHost) {
       throw new CheckError('对方首页返回的不是 HTML 页面');
     }
     const html = await readLimited(r, MAX_HTML);
-    return { html, finalUrl: current };
+    return { html, finalUrl: current, robotsHeader: r.headers.get('x-robots-tag') || '' };
   }
   throw new CheckError('首页跳转次数过多');
 }
@@ -212,13 +253,87 @@ function findBacklink(html, baseUrl) {
   return { ok: false, reason };
 }
 
+/* ---------- 百度可收录性检测 ---------- */
+/* 页面自己标了 noindex 的站，百度不会收录，也不该占本站友链位。 */
+function metaNoIndex(html) {
+  const re = /<meta\b[^>]*>/gi;
+  let m;
+  while ((m = re.exec(String(html || '').slice(0, 300000)))) {
+    const tag = m[0];
+    const nm = /\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    const ct = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    if (!nm || !ct) continue;
+    const name = String(nm[1] ?? nm[2] ?? nm[3] ?? '').trim().toLowerCase();
+    if (!/^(robots|baiduspider|googlebot|bingbot)$/.test(name)) continue;
+    const content = String(ct[1] ?? ct[2] ?? ct[3] ?? '').trim().toLowerCase();
+    if (/(^|[\s,;])noindex([\s,;]|$)/.test(content) || /(^|[\s,;])none([\s,;]|$)/.test(content)) return name;
+  }
+  return '';
+}
+
+function robotsBlocksBaidu(text) {
+  const groups = [];
+  let cur = null, lastAgent = false;
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    const i = line.indexOf(':');
+    if (i < 0) continue;
+    const k = line.slice(0, i).trim().toLowerCase();
+    const v = line.slice(i + 1).trim();
+    if (k === 'user-agent') {
+      if (!lastAgent || !cur) { cur = { agents: [], rules: [] }; groups.push(cur); }
+      cur.agents.push(v.toLowerCase().split('/')[0].trim());
+      lastAgent = true;
+    } else if (k === 'allow' || k === 'disallow') {
+      lastAgent = false;
+      if (cur) cur.rules.push({ allow: k === 'allow', path: v });
+    } else {
+      lastAgent = false;
+    }
+  }
+  const own = groups.filter((g) => g.agents.includes('baiduspider'));
+  const use = own.length ? own : groups.filter((g) => g.agents.includes('*'));
+  for (const g of use) {
+    for (const r of g.rules) {
+      if (!r.allow && (r.path === '/' || r.path === '/*')) return true;
+    }
+  }
+  return false;
+}
+
+/* 只读同源的 /robots.txt；跳转一律不跟，避免被引到内网。读不到按「未禁止」处理。 */
+async function robotsBlockReason(finalUrl) {
+  let target;
+  try { target = new URL('/robots.txt', finalUrl).toString(); } catch (e) { return ''; }
+  let r;
+  try {
+    r = await fetch(target, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(FETCH_TIMEOUT),
+      headers: { 'User-Agent': 'gitd-linkcheck/1.0 (+' + SELF_URL + ')', Accept: 'text/plain,*/*' },
+    });
+  } catch (e) { return ''; }
+  if (!r.ok) { try { await r.body?.cancel?.(); } catch (e) { /* 忽略 */ } return ''; }
+  const text = await readLimited(r, 64 * 1024);
+  return robotsBlocksBaidu(text) ? '对方 robots.txt 禁止 Baiduspider 抓取，百度无法收录这个站' : '';
+}
+
 async function inspect(url, host) {
   try {
-    const { html, finalUrl } = await fetchHome(url, host);
+    const { html, finalUrl, robotsHeader } = await fetchHome(url, host);
+    if (/noindex/i.test(robotsHeader)) {
+      return { ok: false, temporary: false, reason: '对方站点通过 X-Robots-Tag 禁止搜索引擎收录' };
+    }
+    if (metaNoIndex(html)) {
+      return { ok: false, temporary: false, reason: '对方首页的 robots meta 设置了 noindex，百度无法收录' };
+    }
     const hit = findBacklink(html, finalUrl);
-    return hit.ok
-      ? { ok: true, reason: '', href: hit.href, nofollow: hit.nofollow }
-      : { ok: false, temporary: false, reason: hit.reason };
+    if (!hit.ok) return { ok: false, temporary: false, reason: hit.reason };
+    const blocked = await robotsBlockReason(finalUrl);
+    if (blocked) return { ok: false, temporary: false, reason: blocked };
+    return { ok: true, reason: '', href: hit.href, nofollow: hit.nofollow };
   } catch (e) {
     return {
       ok: false,
@@ -311,7 +426,19 @@ async function verify(redis, request) {
   }
   try {
     const now = Date.now();
-    const all = await allItems(redis);
+    const found = await allItems(redis);
+    /* 规则收紧后，历史上已上线的临时站 / 随机前缀站直接清掉，不等连续 3 次失败。
+       这类站不是「撤链」，继续挂着只会拖累本站的友链质量。 */
+    const all = [];
+    for (const r of found) {
+      const bad = hostProblem(r.id);
+      if (bad) {
+        await delItem(redis, r.id);
+        await audit(redis, 'removed', r, '不符合友链收录规则，自动移除：' + bad);
+      } else {
+        all.push(r);
+      }
+    }
     // 长期没加回链的申请自动清理，别让待审队列越堆越多
     for (const r of all) {
       if (r.status === 'pending' && now - (r.created || 0) > PENDING_TTL) {
@@ -413,7 +540,7 @@ export default {
         return json({ ok: true, log: (await cacheGet(redis, 'links:log')) || [] }, 200, 'no-store');
       }
       const list = (await allItems(redis))
-        .filter((x) => x.status === 'approved')
+        .filter((x) => x.status === 'approved' && !hostProblem(x.id))
         .sort((a, b) => (a.approvedAt || 0) - (b.approvedAt || 0))
         .map(publicView);
       return json({ ok: true, links: list }, 200, 'public, s-maxage=60, stale-while-revalidate=300');

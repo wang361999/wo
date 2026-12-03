@@ -100,7 +100,7 @@ ${SYMBOLS}
     <div class="friend-head">
       <div>
         <h2>友情链接</h2>
-        <p>双向链接 · 系统自动检测对方首页回链，通过后上线，撤链自动移除</p>
+        <p>双向链接 · 只收百度能正常收录的独立站点，系统自动检测首页回链与收录状态</p>
       </div>
       <button type="button" class="friend-apply" data-links-open aria-expanded="false" aria-controls="links-panel">申请友链</button>
     </div>
@@ -115,6 +115,9 @@ ${SYMBOLS}
         </div>
         <p><b>第二步 · 填表提交，立刻自动检测</b><br>
         检测到回链就自动上线；此后每天复查一次，连续 3 次查不到回链会自动从本站移除，无需人工干预。</p>
+        <p><b>收录要求</b><br>
+        只收有独立域名、百度能正常收录的站点。临时 / 粘贴 / 隧道托管（如 srv.us、pastehtml.dev、ngrok）、
+        随机长前缀地址、首页标了 noindex 或 robots.txt 禁止 Baiduspider 的页面一律不收。</p>
       </div>
       <form class="friend-form" data-links-form novalidate>
         <label>站点名称<input type="text" name="name" maxlength="24" required placeholder="例：某某工具箱"></label>

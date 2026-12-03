@@ -87,6 +87,11 @@ function setPage(host, html, opt = {}) {
     ct: opt.ct || 'text/html; charset=utf-8', location: opt.location || '',
   });
 }
+/* 友链检测会额外读同源 /robots.txt；默认 404（未禁止），需要时用 setRobots 覆盖 */
+const robotsPages = new Map();
+function setRobots(host, text, status = 200) {
+  robotsPages.set(host, { text: text || '', status });
+}
 function ageLinks() {
   const m = hash('op:links:items');
   for (const [f, v] of m) {
@@ -136,8 +141,13 @@ globalThis.fetch = async (url, opt = {}) => {
     return mockJson({ Status: 0, Answer: data });
   }
   // 友链检测：按 hostname 返回假首页
-  let host = '';
-  try { host = new URL(u).hostname; } catch (e) { /* 不是合法 URL */ }
+  let host = '', pathname = '';
+  try { const p = new URL(u); host = p.hostname; pathname = p.pathname; } catch (e) { /* 不是合法 URL */ }
+  if (host && pathname === '/robots.txt') {
+    const p = robotsPages.get(host);
+    if (!p) return new Response('not found', { status: 404 });
+    return new Response(p.text, { status: p.status, headers: { 'Content-Type': 'text/plain' } });
+  }
   if (host && linkPages.has(host)) {
     const p = linkPages.get(host);
     if (p.status >= 300 && p.status < 400) {
@@ -305,6 +315,17 @@ console.log('\n[links] 友情链接自动审核 / 撤链自动下架');
     ok('拒绝' + label, r.status === 400, { url, status: r.status });
   }
 
+  // 收录门槛：临时 / 粘贴托管与随机长前缀，提交阶段直接拒
+  const unqualified = [
+    ['https://sqtlow7jjmgjdgncr4fhmf7pki.srv.us/', '临时隧道托管随机前缀'],
+    ['https://fjsz0z9m4f4yxupqkar8i8eres0bwqgm.pastehtml.dev/', '粘贴托管随机前缀'],
+    ['https://a1b2c3d4e5f6g7h8i9j0k1l2m3n4.example.org/', '随机长前缀子域'],
+  ];
+  for (const [url, label] of unqualified) {
+    r = await links.fetch(LPOST({ name: '临时站点', url }));
+    ok('拒绝' + label, r.status === 400, { url, status: r.status });
+  }
+
   setPage('friend.example.com', OK_PAGE);
   r = await links.fetch(LPOST({ name: '朋友的工具箱', url: 'https://friend.example.com/deep/page?x=1', desc: '一个工具站' }));
   let j = await body(r);
@@ -333,6 +354,17 @@ console.log('\n[links] 友情链接自动审核 / 撤链自动下架');
   r = await links.fetch(LPOST({ name: '跳转站', url: 'https://jump.example.com/' }));
   j = await body(r);
   ok('首页跳到别的站点被拒', j.status === 'pending' && /别的站点/.test(j.reason || ''), j);
+
+  setPage('noindex.example.com', `<html><head><meta name="robots" content="noindex,nofollow"></head><body>${BACK}</body></html>`);
+  r = await links.fetch(LPOST({ name: '不收录站', url: 'https://noindex.example.com/' }));
+  j = await body(r);
+  ok('meta noindex → 不通过', j.status === 'pending' && /noindex/.test(j.reason || ''), j);
+
+  setPage('robots.example.com', OK_PAGE);
+  setRobots('robots.example.com', 'User-agent: Baiduspider\nDisallow: /\n');
+  r = await links.fetch(LPOST({ name: '屏蔽百度站', url: 'https://robots.example.com/' }));
+  j = await body(r);
+  ok('robots 禁止 Baiduspider → 不通过', j.status === 'pending' && /Baiduspider/.test(j.reason || ''), j);
 
   setPage('waiting.example.com', NO_PAGE);
   r = await links.fetch(LPOST({ name: '待加链接站', url: 'https://waiting.example.com/' }));
@@ -364,6 +396,19 @@ console.log('\n[links] 友情链接自动审核 / 撤链自动下架');
     ok('第 ' + i + ' 轮定时复核执行', r.status === 200 && v.ok === true, v);
   }
   ok('连续 3 次查不到回链 → 自动删除', linkRec('friend.example.com') === null, linkRec('friend.example.com'));
+
+  // 规则收紧前已上线的临时站 / 随机前缀站：复核时按新规则直接移除，不等 3 次失败
+  const BAD_HOST = 'sqtlow7jjmgjdgncr4fhmf7pki.srv.us';
+  hash('op:links:items').set(BAD_HOST, JSON.stringify({
+    id: BAD_HOST, name: '临时站', url: 'https://' + BAD_HOST + '/', desc: '',
+    status: 'approved', fails: 0, created: Date.now(), approvedAt: Date.now(), checked: Date.now(),
+  }));
+  r = await links.fetch(req('/api/links'));
+  j = await body(r);
+  ok('列表不展示不符合收录规则的已上线记录', !j.links.some((x) => /srv\.us/.test(x.url)), j.links);
+  r = await links.fetch(req('/api/links?job=verify', { headers: CRON }));
+  j = await body(r);
+  ok('复核按收录规则移除历史临时站', linkRec(BAD_HOST) === null, linkRec(BAD_HOST));
 
   // 清掉待审记录，让下一轮复核集中到唯一已上线的站点
   for (const h of ['hidden.example.com', 'comment.example.com', 'script.example.com', 'jump.example.com']) {
