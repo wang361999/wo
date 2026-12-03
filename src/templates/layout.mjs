@@ -117,7 +117,8 @@ ${SYMBOLS}
         检测到回链就自动上线；此后每天复查一次，连续 3 次查不到回链会自动从本站移除，无需人工干预。</p>
         <p><b>收录要求</b><br>
         只收有独立域名、百度能正常收录的站点。临时 / 粘贴 / 隧道托管（如 srv.us、pastehtml.dev、ngrok）、
-        随机长前缀地址、首页标了 noindex 或 robots.txt 禁止 Baiduspider 的页面一律不收。</p>
+        随机长前缀地址、首页标了 noindex 或 robots.txt 禁止 Baiduspider 的页面一律不收；
+        色情、赌博、毒品、枪支、诈骗、暴恐、网络黑产等违法类网站也一律不收。</p>
       </div>
       <form class="friend-form" data-links-form novalidate>
         <label>站点名称<input type="text" name="name" maxlength="24" required placeholder="例：某某工具箱"></label>

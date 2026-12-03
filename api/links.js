@@ -15,6 +15,8 @@
  *   - 主域名前的子域标签是随机长前缀（长、无连字符、数字多或几乎无元音）直接拒收；
  *   - 首页 meta robots 标 noindex、响应头带 X-Robots-Tag: noindex、robots.txt 禁止
  *     Baiduspider 抓取的，均判定为不可收录；
+ *   - 违法类内容（色情、赌博、毒品、枪支、诈骗、暴恐、网络黑产、违禁品交易）：
+ *     站名 / 简介命中直接拒，首页标题 / meta 命中直接拒，正文多次命中才拒；
  *   - 规则收紧前已上线的历史记录，下次复核时按同一规则自动移除。
  *
  * 安全：SSRF 防护（域名白名单校验 + 逐步跟随重定向再校验）、同源写校验、
@@ -33,7 +35,19 @@ const SELF_URL = 'https://www.gitd.cn/';
 const KEY = P + 'links:items';        // Hash: field = host, value = 记录 JSON
 const LOCK = P + 'links:lock';        // 复核互斥锁，防并发重复跑
 const HOST_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
-const BAD_WORDS = /(博彩|赌博|色情|成人影片|办证|代开发票|代孕|枪支|毒品|私服|刷单|诈骗|套现|洗钱|盗版|外挂)/i;
+/* 违法类内容识别：色情、赌博、毒品、枪支、诈骗、暴恐、网络黑产、违禁品交易。
+   名称 / 简介命中任意一条即拒；首页标题 / meta 命中即拒；正文需多次命中才拒，
+   避免正常法律、新闻类站点只因提到一次关键词被误伤。 */
+const ILLEGAL = [
+  { label: '色情低俗', re: /(色情|淫秽|成人影片|成人视频|裸聊|约炮|嫖娼|招嫖|楼凤|情色|黄片|A片|成人网|性交易)/i },
+  { label: '赌博博彩', re: /(博彩|赌博|赌场|线上赌|下注|六合彩|时时彩|百家乐|老虎机|体育投注|彩票投注|棋牌赌博)/i },
+  { label: '毒品', re: /(毒品|冰毒|海洛因|摇头丸|K粉|可卡因|贩毒|吸毒|制毒|迷药|乖乖水)/i },
+  { label: '枪支弹药', re: /(枪支|弹药|手枪|步枪|猎枪|仿真枪|气枪|军火|爆炸物|炸药)/i },
+  { label: '诈骗与非法集资', re: /(诈骗|刷单|洗钱|套现|非法集资|传销|庞氏|杀猪盘|资金盘|代开发票|办假证|办证刻章)/i },
+  { label: '暴力恐怖', re: /(恐怖主义|极端组织|圣战|恐怖袭击|自制炸弹|爆炸教程|暴力恐怖)/i },
+  { label: '黑客与网络黑产', re: /(黑客接单|游戏外挂|私服|盗号|木马|钓鱼网站|撞库|免杀|渗透接单)/i },
+  { label: '违禁品交易', re: /(代孕|器官买卖|卖肾|象牙|犀牛角|野生动物制品|假币|假钞|假药|非法行医|盗版资源|盗版软件)/i },
+];
 const HIDDEN_RE = /\bhidden\b|aria-hidden\s*=\s*["']?true|display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?![.\d])|font-size\s*:\s*0(?:px|em|rem)?\b|width\s*:\s*0(?:px)?\b|height\s*:\s*0(?:px)?\b/i;
 /* 临时 / 粘贴 / 隧道类托管：地址是随机长前缀，站点随时失效，百度不会收录。
    这类地址即使放上回链，也只会给本站制造垃圾友链，提交阶段就直接拒掉。 */
@@ -221,6 +235,57 @@ function decodeEntities(s) {
     .replace(/&#0?39;|&apos;/gi, "'").replace(/&#38;/g, '&').trim();
 }
 
+/* ---------- 违法类内容检测 ---------- */
+/* 名称 / 简介这类自述文字，命中一次就足以判定。 */
+function illegalTextReason(text) {
+  const s = String(text || '');
+  if (!s) return '';
+  for (const c of ILLEGAL) {
+    const m = c.re.exec(s);
+    if (m) return '站点内容涉及' + c.label + '（“' + m[1] + '”），属于违法类网站，不能收录';
+  }
+  return '';
+}
+
+function metaContent(html, key) {
+  const re = /<meta\b[^>]*>/gi;
+  let m;
+  while ((m = re.exec(String(html || '')))) {
+    const tag = m[0];
+    const nm = /\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    if (!nm) continue;
+    if (String(nm[1] ?? nm[2] ?? nm[3] ?? '').trim().toLowerCase() !== key) continue;
+    const ct = /\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+    if (ct) return decodeEntities(ct[1] ?? ct[2] ?? ct[3] ?? '').slice(0, 500);
+  }
+  return '';
+}
+
+function visibleText(html) {
+  return stripNoise(html).replace(/<[^>]*>/g, ' ').replace(/&[a-zA-Z#0-9]+;/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 60000);
+}
+
+/* 标题 / meta 命中即拒；正文要累计命中 3 次才拒，避免法律、新闻类正常站点被误伤。 */
+function illegalPageReason(html) {
+  const head = [
+    (String(html || '').match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || '',
+    metaContent(html, 'description'),
+    metaContent(html, 'keywords'),
+  ].join(' ');
+  const headHit = illegalTextReason(head);
+  if (headHit) return headHit;
+
+  const body = visibleText(html);
+  if (!body) return '';
+  let hits = 0, firstLabel = '';
+  for (const c of ILLEGAL) {
+    const n = (body.match(new RegExp(c.re.source, 'gi')) || []).length;
+    if (n) { hits += n; if (!firstLabel) firstLabel = c.label; }
+  }
+  return hits >= 3 ? '首页正文多次出现' + firstLabel + '类违禁内容，不能收录' : '';
+}
+
 function isSelfHref(href, base) {
   const s = String(href || '').trim();
   if (!s || /^(javascript|data|mailto|tel|#):?/i.test(s)) return false;
@@ -329,6 +394,8 @@ async function inspect(url, host) {
     if (metaNoIndex(html)) {
       return { ok: false, temporary: false, reason: '对方首页的 robots meta 设置了 noindex，百度无法收录' };
     }
+    const illegal = illegalPageReason(html);
+    if (illegal) return { ok: false, temporary: false, reason: illegal };
     const hit = findBacklink(html, finalUrl);
     if (!hit.ok) return { ok: false, temporary: false, reason: hit.reason };
     const blocked = await robotsBlockReason(finalUrl);
@@ -477,7 +544,8 @@ async function submit(redis, request, ip) {
   const name = cleanText(body.name, 24);
   const desc = cleanText(body.desc, 60);
   if (name.length < 2) return json({ error: '请填 2 个字以上的站点名称' }, 400);
-  if (BAD_WORDS.test(name + ' ' + desc)) return json({ error: '站点名称或简介含有不适宜的内容' }, 400);
+  const badText = illegalTextReason(name + ' ' + desc);
+  if (badText) return json({ error: badText }, 400);
   const n = normalizeUrl(body.url);
   if (n.error) return json({ error: n.error }, 400);
 

@@ -196,6 +196,7 @@ scripts/api-selftest.mjs  6 个同源接口的离线回归测试（内存 Redis 
 |---|---|
 | 提交 | 页脚「申请友链」填站名 / 首页地址 / 简介，`POST /api/links` 立刻抓对方首页核验 |
 | 收录门槛 | 只收百度能正常收录的正常站点：临时 / 粘贴 / 隧道托管（`srv.us`、`pastehtml.dev`、`ngrok`、`trycloudflare` 等）与随机长前缀地址直接拒收；首页 `meta robots` 标 `noindex`、响应头带 `X-Robots-Tag: noindex`、`robots.txt` 禁止 `Baiduspider` 的，均判定为不可收录 |
+| 违法类过滤 | 色情、赌博、毒品、枪支、诈骗与非法集资、暴力恐怖、黑客与网络黑产、违禁品交易八类：站名 / 简介命中直接拒，首页标题 / meta 命中直接拒，正文累计命中 3 次才拒（避免法律、新闻类站点被误伤） |
 | 自动通过 | 首页 HTML 里有一条**可见**的、指向 `www.gitd.cn`（或 `gitd.cn`）的 `<a>` → 立即上线，前端马上把卡片插进列表 |
 | 自动复核 | `vercel.json` 的 Cron 每天 UTC 02:00 触发 `/api/links-verify` → `/api/links?job=verify`；GitHub Actions 每天 UTC 02:17 再兜一次，也可手动重跑 |
 | 自动删除 | 连续 **3 次**复核查不到回链 → 从 Redis 删除，页面上同步消失；规则收紧前已上线的临时站 / 随机前缀站，在下一轮复核时按新规则直接移除 |
@@ -221,7 +222,7 @@ scripts/api-selftest.mjs  6 个同源接口的离线回归测试（内存 Redis 
 
 `vercel.json` 已配好 `buildCommand: node build.mjs`、`outputDirectory: dist`、`framework: null` 和一条每日 Cron，导入仓库即可，无需手填构建命令。每日复核由平台 Cron 与 `.github/workflows/links-verify.yml` 双触发，不需要额外配置。`api/` 下的 6 个文件会各自发布成 Vercel Function（`stats` / `net` / `fx` / `sync` / `links` / `links-verify`），共享代码在 `server/store.mjs`——故意放在 `api/` 目录外，避免被当成一个可访问的路由。数据库在 Dashboard → Storage 创建并 Connect 到项目即可，环境变量由集成自动注入，不需要手动填；`CRON_SECRET` 是可选的加固项，不配也能跑。
 
-发版前建议跑 `npm run check`：它会先用内存版 Redis、假上游和假对方首页把 6 个接口完整跑一遍（72 项断言，含回链检测、百度可收录性判定与撤链自动下架），再构建并跑 SEO 体检。接口测试不需要网络、不需要凭据，也不会碰线上数据。
+发版前建议跑 `npm run check`：它会先用内存版 Redis、假上游和假对方首页把 6 个接口完整跑一遍（83 项断言，含回链检测、百度可收录性与违法类内容判定、撤链自动下架），再构建并跑 SEO 体检。接口测试不需要网络、不需要凭据，也不会碰线上数据。
 
 `build.mjs` 末尾还有一道「生产域名视角」补扫：本地 canonical 是 localhost，SEO 体检会跳过占位域名检查，页面里写了 `example.com` / `xxx.vercel.app` 时本地全绿、上了 Vercel 才 586 页全红。补扫把这类问题直接挡在本地构建阶段；要完整复现生产构建，可跑 `SITE_URL=https://www.gitd.cn node build.mjs`。
 

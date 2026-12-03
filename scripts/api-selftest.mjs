@@ -366,6 +366,27 @@ console.log('\n[links] 友情链接自动审核 / 撤链自动下架');
   j = await body(r);
   ok('robots 禁止 Baiduspider → 不通过', j.status === 'pending' && /Baiduspider/.test(j.reason || ''), j);
 
+  // 违法类内容：标题 / meta 命中即拒，正文多次命中才拒
+  setPage('gamble.example.com', `<html><head><title>在线赌博平台</title></head><body>${BACK}</body></html>`);
+  r = await links.fetch(LPOST({ name: '某娱乐站', url: 'https://gamble.example.com/' }));
+  j = await body(r);
+  ok('首页标题涉赌 → 不通过', j.status === 'pending' && /赌博/.test(j.reason || ''), j);
+
+  setPage('adult.example.com', `<html><head><meta name="description" content="高清成人视频在线观看"></head><body>${BACK}</body></html>`);
+  r = await links.fetch(LPOST({ name: '某影视站', url: 'https://adult.example.com/' }));
+  j = await body(r);
+  ok('首页 meta 涉黄 → 不通过', j.status === 'pending' && /色情/.test(j.reason || ''), j);
+
+  setPage('illegal-body.example.com', `<html><head><title>某站</title></head><body>${BACK} 博彩 赌博 赌场 下注</body></html>`);
+  r = await links.fetch(LPOST({ name: '某站', url: 'https://illegal-body.example.com/' }));
+  j = await body(r);
+  ok('正文多次出现违禁内容 → 不通过', j.status === 'pending' && /违法|违禁/.test(j.reason || ''), j);
+
+  setPage('legal.example.com', `<html><head><title>法律科普</title></head><body>${BACK} 本文只讨论赌博的法律后果，不提供任何投注服务。</body></html>`);
+  r = await links.fetch(LPOST({ name: '普法网', url: 'https://legal.example.com/' }));
+  j = await body(r);
+  ok('正文只提一次不误伤', j.status === 'approved', j);
+
   setPage('waiting.example.com', NO_PAGE);
   r = await links.fetch(LPOST({ name: '待加链接站', url: 'https://waiting.example.com/' }));
   j = await body(r);
@@ -433,8 +454,15 @@ console.log('\n[links] 友情链接自动审核 / 撤链自动下架');
   r = await links.fetch(req('/api/links?job=verify', { headers: { ...SITE } }));
   ok('本站页面能触发惰性复核兜底', r.status === 200, r.status);
 
-  r = await links.fetch(LPOST({ name: '某某博彩网', url: 'https://ok.example.com/' }));
-  ok('敏感词被拒 400', r.status === 400);
+  const illegalNames = [
+    ['某某色情网', '色情'], ['澳门赌场在线', '赌博'], ['毒品代购', '毒品'],
+    ['仿真枪专卖', '枪支'], ['刷单兼职诈骗', '诈骗'], ['恐怖主义宣传', '暴恐'],
+    ['黑客接单破解', '网络黑产'], ['代孕咨询', '违禁品'],
+  ];
+  for (const [name, label] of illegalNames) {
+    r = await links.fetch(LPOST({ name, url: 'https://ok.example.com/' }));
+    ok('违法类站名被拒：' + label, r.status === 400, { name, status: r.status });
+  }
   r = await links.fetch(LPOST({ name: 'X', url: 'https://ok.example.com/' }));
   ok('站名过短被拒 400', r.status === 400);
   delete process.env.CRON_SECRET;
